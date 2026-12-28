@@ -1,0 +1,60 @@
+name: import-kernel
+
+# Bridge only: republish a kernel binary that was already built and verified elsewhere as
+# an artifact in THIS repository, so firmware-only.yml (which resolves artifacts through
+# ${{ github.repository }}) can consume it without a macOS runner.
+# Nothing here compiles XNU. The sha256 guard below is the safety: a mismatched asset stops
+# the run instead of silently feeding firmware-only a different kernel.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: release tag in this repo holding the kernel asset
+        required: false
+        default: xnu-kernel-eb90a648
+      kernel_name:
+        description: asset filename inside the release
+        required: false
+        default: kernel.development.sweet
+      expected_sha256:
+        description: required SHA-256 of the asset (build aborts if it differs)
+        required: false
+        default: eb90a648b1d434670c3ef1c4eebccf064c955c1ed315e9c18ec92ef7332c4eff
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch the kernel from this repo's release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          gh release download "${{ inputs.release_tag }}" \
+            --repo "$GITHUB_REPOSITORY" -p "${{ inputs.kernel_name }}" -D out --clobber
+          ls -l out
+          echo "${{ inputs.expected_sha256 }}  out/${{ inputs.kernel_name }}" | sha256sum -c -
+          # Mach-O arm64 MH_EXECUTE sanity: magic feedfacf, cputype 0x0100000c, filetype 2
+          python3 - "${{ inputs.expected_sha256 }}" <<'PY'
+          import struct, sys
+          b = open('out/kernel.development.sweet', 'rb').read(16)
+          magic, cputype, cpusub, filetype = struct.unpack('<IiII', b)
+          assert magic == 0xFEEDFACF, f'not a 64-bit Mach-O: {magic:#x}'
+          assert cputype & 0x0100000C == 0x0100000C, f'not arm64: {cputype:#x}'
+          assert filetype == 2, f'not MH_EXECUTE: {filetype}'
+          print(f'Mach-O ok: arm64 MH_EXECUTE, cpusubtype {cpusub}')
+          PY
+
+      - name: Publish it as the artifact firmware-only expects
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-kernel
+          path: out/${{ inputs.kernel_name }}
+          if-no-files-found: error
+          retention-days: 90
